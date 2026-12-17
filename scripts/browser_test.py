@@ -1,0 +1,268 @@
+"""Run with python3 scripts/browser_test.py. Uses a local server, no public radio services."""
+import io
+import json
+import os
+import shutil
+import threading
+import unittest
+import wave
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def audio_fixture():
+    out = io.BytesIO()
+    with wave.open(out, "wb") as stream:
+        stream.setparams((1, 2, 8000, 0, "NONE", ""))
+        stream.writeframes((b"\x30\x00" * 10 + b"\xd0\xff" * 10) * 400 * 40)
+    return out.getvalue()
+
+
+WAV = audio_fixture()
+REMOTE = dict(stationuuid="test-1", name="Tokyo Beats", countrycode="JP",
+              url_resolved="https://radio.example/test", tags="jazz", lastcheckok=1)
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def log_message(self, *args):
+        pass
+
+
+class RadioTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}/"
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.errors = []
+        self.requests = []
+        self.failures = set()
+        self.page = self.browser.new_page(
+            viewport=dict(width=1440, height=920),
+            service_workers="allow" if self._testMethodName == "test_offline_shell" else "block"
+        )
+        self.page.set_default_timeout(5000)
+        self.page.on("pageerror", lambda exc: self.errors.append(exc.stack))
+        self.page.route("https://**/*", self.handle)
+        self.page.goto(self.base)
+        self.js = self.page.evaluate
+        self.wait = self.page.wait_for_function
+
+    def tearDown(self):
+        self.page.context.close()
+        self.assertEqual(self.errors, [])
+
+    def handle(self, route):
+        req = route.request
+        url = urlparse(req.url)
+        self.requests.append(req.url)
+        if req.resource_type == "media":
+            if url.hostname in self.failures:
+                route.fulfill(status=404, body="no stream")
+            else:
+                route.fulfill(content_type="audio/wav", body=WAV)
+        elif url.hostname == "api.radioparadise.com":
+            route.fulfill(json=dict(artist="Singer", title="Song", cover="https://radio.example/cover.png"))
+        elif url.hostname == "radio.example" and url.path == "/test":
+            title = b"StreamTitle='Artist - Test';".ljust(32, b"\x00")
+            route.fulfill(body=b"1234\x02" + title, headers={"icy-metaint": "4",
+                          "Access-Control-Expose-Headers": "icy-metaint"})
+        elif url.hostname == "nl1.api.radio-browser.info":
+            query = parse_qs(url.query)
+            if url.path.endswith("/countries"):
+                route.fulfill(json=[dict(iso_3166_1="JP")])
+            elif query.get("name") == ["Tokyo"] or query.get("countrycode") == ["JP"]:
+                route.fulfill(json=[REMOTE])
+            else:
+                route.abort()
+        else:
+            route.abort()
+
+    def test_first_visit_without_directory(self):
+        p = self.page
+        p.route("https://**/*", lambda route: route.abort())
+        self.js("localStorage.clear()")
+        p.reload()
+        p.wait_for_selector("#retry")
+        self.assertEqual(p.locator("#countrySelect option").count(), 13)
+        p.select_option("#countrySelect", "FR")
+        self.assertIn("FIP", p.inner_text("#stationList"))
+        p.select_option("#countrySelect", "")
+        p.locator(".station-main").first.click()
+        self.wait("player.state === 'error'")
+        self.assertEqual(self.js("player.failed.size"), 8)
+        self.assertEqual(self.js("library.history"), [])
+
+    def test_old_favorites_and_import(self):
+        p = self.page
+        self.js("s => localStorage.setItem('radio-online:favorite-stations', JSON.stringify([s]))", REMOTE)
+        p.reload()
+        p.click("#sidebar [data-view=favorites]")
+        with p.expect_file_chooser() as picker:
+            p.get_by_text("Импорт", exact=True).click()
+        imported = [REMOTE, dict(name="FM", url="https://radio.example/fm"),
+                    dict(name="Unsafe", url="javascript:alert(1)")]
+        picker.value.set_files(dict(name="old.json", mimeType="application/json",
+                                    buffer=json.dumps(imported).encode()))
+        p.wait_for_selector("#stationList li:nth-child(2)")
+        self.assertEqual(p.locator("#stationList strong").all_text_contents(), ["Tokyo Beats", "FM"])
+        with p.expect_download() as downloaded:
+            p.get_by_text("Экспорт", exact=True).click()
+        data = json.loads(downloaded.value.path().read_text())
+        self.assertEqual([s["name"] for s in data["stations"]], ["Tokyo Beats", "FM"])
+
+    def test_fallback_player_tracks_and_history(self):
+        p = self.page
+        self.failures.add("radiorecord.hostingradio.ru")
+        p.locator(".station-main").first.click()
+        self.wait("player.audio?.currentTime > 0 && player.track?.title === 'Song'")
+        self.assertIn("Singer", p.inner_text("#currentInfo"))
+        self.assertTrue(p.locator("#cover img").count() == 1 or
+                        self.js("player.track.cover.endsWith('/cover.png')"))
+        p.click("#nextStation")
+        self.wait("player.state === 'playing' && player.current.name === 'FIP'")
+        self.assertEqual(self.js("library.history.map(s=>s.name)"), ["FIP", "Radio Paradise"])
+        p.click("#prevStation")
+        self.wait("player.state === 'playing' && player.current.name === 'Radio Paradise'")
+        p.click("#playPauseBtn")
+        self.assertEqual(self.js("player.state"), "paused")
+
+    def test_global_search_map_and_icy(self):
+        p = self.page
+        p.fill("#searchInput", "Tokyo")
+        p.get_by_text("Tokyo Beats", exact=True).first.click()
+        self.wait("player.track?.title === 'Test'")
+        self.assertIn("Artist", p.inner_text("#currentInfo"))
+        self.assertTrue(any("name=Tokyo" in u and "countrycode" not in u for u in self.requests))
+        p.click("#sidebar [data-view=map]")
+        p.wait_for_selector("#world path[data-code=JP]")
+        p.locator("#world path[data-code=JP]").dispatch_event("click")
+        self.wait("visible[0]?.name === 'Tokyo Beats'")
+        self.assertEqual(p.input_value("#countrySelect"), "JP")
+        self.assertIn("Япония", p.inner_text("#countryLabel"))
+        p.click("#zoomIn")
+        self.assertGreater(self.js("$('world').clientWidth"), self.js("$('world').parentElement.clientWidth"))
+        p.click("#zoomReset")
+        self.assertEqual(self.js("$('world').style.width"), "100%")
+
+    def test_library_and_sharing(self):
+        p = self.page
+        p.locator(".fav").first.click()
+        p.select_option("#countrySelect", "FR")
+        p.click("#sidebar [data-view=favorites]")
+        self.assertEqual(p.locator("#stationList strong").all_text_contents(), ["Radio Paradise"])
+        p.click(".station [data-action=more]")
+        p.get_by_text("Добавить в очередь", exact=True).click()
+        p.click("#sidebar [data-view=queue]")
+        p.click(".station-main")
+        self.wait("player.state === 'playing' && library.queue.length === 0")
+        p.click("#addStation")
+        p.fill("#customName", "<em>My Stream</em>")
+        p.fill("#customUrl", "https://radio.example/local?x=1&y=2")
+        p.click("#stationForm button")
+        self.assertEqual(p.locator("#stationList em").count(), 0)
+        p.click(".station [data-action=more]")
+        p.get_by_text("Мои подборки", exact=True).click()
+        p.click("#modalContent .menu-item")
+        p.fill("#playlistName", "Вечер")
+        p.click("#playlistForm button")
+        p.reload()
+        p.click("#playlists button")
+        self.assertEqual(p.inner_text("#stationList strong"), "<em>My Stream</em>")
+        p.click(".station [data-action=more]")
+        p.get_by_text("Поделиться", exact=True).click()
+        link = p.input_value("#shareUrl")
+        p.click("#closeModal")
+        p.goto(link)
+        self.assertEqual(p.inner_text("#sharedHost"), "radio.example")
+        self.assertFalse(self.js("player.active"))
+        p.click("#openShared")
+        self.wait("player.state === 'playing'")
+        self.assertEqual(self.js("player.current.url_resolved"), "https://radio.example/local?x=1&y=2")
+
+    def test_timers_and_reconnect(self):
+        p = self.page
+        p.clock.install()
+        p.click("#scanBtn")
+        self.wait("player.state === 'playing'")
+        first = self.js("stationId(player.current)")
+        p.clock.fast_forward(15500)
+        self.wait("player.state === 'playing'")
+        self.assertNotEqual(first, self.js("stationId(player.current)"))
+        p.click("#stay")
+        p.click("#travelBtn")
+        self.wait("player.state === 'playing'")
+        country = self.js("player.current.countrycode")
+        p.clock.fast_forward(180500)
+        self.wait("player.state === 'playing'")
+        self.assertNotEqual(country, self.js("player.current.countrycode"))
+        self.assertIn(":", p.inner_text("#heroText"))
+        p.click("#stay")
+        p.context.set_offline(True)
+        self.wait("player.state === 'offline'")
+        p.context.set_offline(False)
+        self.wait("player.state === 'playing'")
+        p.click("#timerBtn")
+        p.get_by_text("15 мин", exact=True).click()
+        p.clock.fast_forward(900500)
+        self.wait("player.state === 'paused' && !player.sleepEnd")
+
+    def test_layout_themes_and_filters(self):
+        p = self.page
+        p.click("#advancedModeToggle")
+        p.select_option("#bitrateFilter", "192")
+        self.assertTrue(self.js("visible.length>0 && visible.every(s=>s.bitrate>=192)"))
+        p.click("#resetFilters")
+        p.click("[data-preset=work]")
+        self.assertIn("Groove Salad", p.inner_text("#stationList"))
+        p.click("#settingsBtn")
+        p.select_option("#themeSelect", "light")
+        p.reload()
+        self.assertEqual(self.js("document.documentElement.dataset.theme"), "light")
+        for width in (320, 390, 768, 1024, 1280, 1920):
+            p.set_viewport_size(dict(width=width, height=820))
+            self.assertLessEqual(self.js("document.documentElement.scrollWidth"), width)
+        p.set_viewport_size(dict(width=390, height=844))
+        p.click("#menuBtn")
+        p.get_by_role("button", name="Моё радио", exact=True).click()
+        self.assertEqual(p.inner_text("#pageTitle"), "Моё радио")
+        p.click(".tabs [data-view=search]")
+        self.assertTrue(p.is_visible("#searchInput"))
+        p.click("#expandPlayer")
+        p.click("#fullPlay")
+        self.wait("player.state === 'playing'")
+        self.assertTrue(p.is_visible("#hostLine"))
+
+    def test_offline_shell(self):
+        p = self.page
+        self.wait("navigator.serviceWorker.controller !== null")
+        p.locator(".fav").first.click()
+        p.context.set_offline(True)
+        p.reload()
+        p.click("#sidebar [data-view=favorites]")
+        self.assertEqual(p.inner_text("#stationList strong"), "Radio Paradise")
+        p.click("#sidebar [data-view=map]")
+        self.wait("document.querySelectorAll('#world path').length > 150")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

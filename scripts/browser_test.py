@@ -252,6 +252,89 @@ class RadioTests(unittest.TestCase):
         self.wait("player.state === 'playing'")
         self.assertTrue(p.is_visible("#hostLine"))
 
+    def test_live_map_and_listening_report(self):
+        p = self.page
+        p.click("#sidebar [data-view=map]")
+        p.wait_for_selector("#nightLayer")
+        self.assertTrue(p.locator("#nightLayer").get_attribute("d"))
+        self.assertEqual(p.locator(".city-time").count(), len(self.js("Object.keys(destinations)")))
+        p.uncheck("#daylightToggle")
+        self.assertEqual(p.locator("#nightLayer").evaluate("(e)=>e.style.display"), "none")
+        p.check("#daylightToggle")
+        p.click("#sidebar [data-view=home]")
+        p.locator(".station-main").first.click()
+        self.wait("player.state==='playing'")
+        self.wait("RadioExperience.exportStats().rows.some(r=>r.ms>=500)",timeout=7000)
+        self.assertIn("Слышал эфир",p.locator(".station").first.inner_text())
+        p.click("#wrappedBtn")
+        self.assertIn("ПРОСЛУШАНО",p.inner_text("#modalContent"))
+        p.click("#closeModal")
+        p.click("#muteBtn")
+        old=self.js("RadioExperience.exportStats().rows.reduce((n,r)=>n+r.ms,0)")
+        p.wait_for_timeout(1200)
+        self.assertLess(self.js("RadioExperience.exportStats().rows.reduce((n,r)=>n+r.ms,0)")-old,350)
+        p.click("#muteBtn")
+        p.click("#playPauseBtn")
+        self.assertEqual(self.js("player.state"),"paused")
+
+    def test_pro_player_and_full_backup(self):
+        p=self.page
+        # The audio fixture is synthetic. External URLs are intercepted, never fetched.
+        station=self.js("starterStations[0].url_resolved")
+        def cors_media(route):
+            if route.request.resource_type=="media":
+                route.fulfill(content_type="audio/wav", body=WAV, headers={"Access-Control-Allow-Origin":"*"})
+            else: route.fallback()
+        p.route(station,cors_media)
+        p.locator(".station-main").first.click()
+        self.wait("player.state==='playing'")
+        p.click("#expandPlayer")
+        p.click("#dspToggle")
+        self.wait("player.state==='playing' && document.getElementById('dspStatus').textContent.includes('реальный спектр')",timeout=8000)
+        p.locator("#eq-bass").fill("5")
+        p.click("#eqReset")
+        self.assertEqual(p.locator("#eq-bass").input_value(),"0")
+        p.click("#theaterBtn")
+        self.assertIn("theater",p.locator("#modal").get_attribute("class") or "")
+        p.click("#closeModal")
+        p.click("#currentFav")
+        p.click("#fullBackupBtn")
+        with p.expect_download() as downloaded:
+            p.get_by_role("button",name="Скачать полную копию").click()
+        data=json.loads(Path(downloaded.value.path()).read_text())
+        self.assertEqual(data["format"],"radio-online-backup-v1")
+        self.assertTrue(data["library"]["favorites"])
+        self.assertTrue(data["stats"]["rows"])
+        p.click("#closeModal")
+        p.click("#fullBackupBtn")
+        with p.expect_file_chooser() as picker:
+            p.get_by_role("button",name="Импортировать и объединить").click()
+        picker.value.set_files({"name":"backup.json","mimeType":"application/json","buffer":json.dumps(data).encode()})
+        p.get_by_role("button",name="Импортировать и применить").click()
+        p.wait_for_selector("#pageTitle")
+        self.assertTrue(self.js("library.favorites.length"))
+
+    def test_dsp_cors_fallback(self):
+        p=self.page
+        p.locator(".station-main").first.click()
+        self.wait("player.state==='playing'")
+        old=self.js("stationId(player.current)")
+        url=self.js("player.current.url_resolved")
+        def no_cors(route):
+            if route.request.resource_type=="media" and route.request.headers.get("origin"):
+                route.abort()
+            else: route.fallback()
+        p.route(url,no_cors)
+        p.click("#expandPlayer")
+        p.click("#dspToggle")
+        try:
+            self.wait("player.state==='playing' && document.getElementById('dspStatus').textContent.includes('Поток не поддерживает CORS')",timeout=8000)
+        except Exception:
+            print(self.js("({state:player.state, status:document.getElementById('dspStatus').textContent, audio:player.audio?.crossOrigin, id:stationId(player.current)})"))
+            raise
+        self.assertEqual(self.js("stationId(player.current)"),old)
+        self.assertFalse(self.js("Boolean(player.audio.crossOrigin)"))
+
     def test_offline_shell(self):
         p = self.page
         self.wait("navigator.serviceWorker.controller !== null")

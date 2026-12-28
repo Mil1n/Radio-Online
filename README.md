@@ -165,3 +165,5 @@ python3 scripts/browser_test.py
 **Ресурсы** · [Radio Browser API](https://api.radio-browser.info/) · [Natural Earth](https://www.naturalearthdata.com/) через [world-atlas](assets/world-atlas-LICENSE.txt) · [Lucide](assets/Lucide-LICENSE.txt) · [Manrope](assets/Manrope-LICENSE.txt)
 
 Музыка и программы передаются напрямую радиостанциями. Права на эфир и фирменные знаки принадлежат их владельцам.
+
+На карте отдельные интерактивные точки обозначают станции, для которых каталог сообщает координаты. Нажатие на точку прокручивает к карточке, но не запускает эфир. В расширенных фильтрах можно сохранить до 20 именованных локальных профилей (страна, жанр, язык, качество и сортировка) и переключаться между ними.

@@ -25,7 +25,7 @@ def audio_fixture():
 
 WAV = audio_fixture()
 REMOTE = dict(stationuuid="test-1", name="Tokyo Beats", countrycode="JP",
-              url_resolved="https://radio.example/test", tags="jazz", lastcheckok=1)
+              url_resolved="https://radio.example/test", tags="jazz", lastcheckok=1, geo_lat=35.6, geo_long=139.7)
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -163,6 +163,25 @@ class RadioTests(unittest.TestCase):
         self.assertGreater(self.js("$('world').clientWidth"), self.js("$('world').parentElement.clientWidth"))
         p.click("#zoomReset")
         self.assertEqual(self.js("$('world').style.width"), "100%")
+
+    def test_station_map_and_listening_profiles(self):
+        p = self.page
+        p.click("#sidebar [data-view=map]")
+        p.wait_for_selector("#world path[data-code=JP]")
+        p.locator("#world path[data-code=JP]").dispatch_event("click")
+        self.wait("visible[0]?.name === 'Tokyo Beats'")
+        p.wait_for_selector("#world .station-pin")
+        p.locator("#world .station-pin").first.dispatch_event("click")
+        self.assertNotEqual(self.js("player.state"), "playing")
+        p.click("#advancedModeToggle")
+        p.on("dialog", lambda d: d.accept("Japan Jazz") if d.type == "prompt" else d.accept())
+        p.click("#saveListeningProfile")
+        p.select_option("#countrySelect", "")
+        p.select_option("#profileSelect", "0")
+        self.wait("document.getElementById('countrySelect').value === 'JP'")
+        self.assertEqual(self.js("listeningProfiles[0].name"), "Japan Jazz")
+        p.click("#deleteListeningProfile")
+        self.assertEqual(self.js("listeningProfiles.length"),0)
 
     def test_library_and_sharing(self):
         p = self.page

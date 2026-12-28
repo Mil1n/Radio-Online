@@ -54,6 +54,7 @@ class RadioTests(unittest.TestCase):
     def setUp(self):
         self.errors = []
         self.requests = []
+        self.media_requests = []
         self.failures = set()
         self.page = self.browser.new_page(
             viewport=dict(width=1440, height=920),
@@ -81,6 +82,7 @@ class RadioTests(unittest.TestCase):
             return
         self.requests.append(req.url)
         if req.resource_type == "media":
+            self.media_requests.append(req.url)
             if url.hostname in self.failures:
                 route.fulfill(status=404, body="no stream")
             else:
@@ -101,6 +103,64 @@ class RadioTests(unittest.TestCase):
                 route.abort()
         else:
             route.abort()
+
+    def test_volume_preference_and_responsive_dock(self):
+        p = self.page
+        slider = p.locator("#volumeControl")
+        mute = p.locator("#muteBtn")
+        for width, height in [(1536, 864), (1024, 680), (900, 600), (760, 500), (390, 844), (320, 568)]:
+            p.set_viewport_size(dict(width=width, height=height))
+            for element in (slider, mute, p.locator("#playPauseBtn")):
+                self.assertTrue(element.is_visible())
+                box = element.bounding_box()
+                self.assertGreaterEqual(box["x"], 0)
+                self.assertLessEqual(box["x"] + box["width"], width + 1)
+                self.assertLessEqual(box["y"] + box["height"], height + 1)
+            self.assertTrue(self.js("""() => {
+                const controls = [...document.querySelectorAll('.transport button, #volumeControl, #muteBtn')]
+                  .filter(e=>e.getBoundingClientRect().width);
+                return controls.every((a,i)=>controls.slice(i+1).every(b=>{
+                    const r=a.getBoundingClientRect(),s=b.getBoundingClientRect();
+                    return r.right<=s.left+.5||s.right<=r.left+.5||r.bottom<=s.top+.5||s.bottom<=r.top+.5;
+                }));
+            }"""))
+        slider.focus()
+        slider.press("Home")
+        for _ in range(3):
+            slider.press("ArrowRight")
+        self.assertEqual(self.js("player.volume"), .03)
+        self.assertEqual(p.inner_text("#volumeValue"), "3%")
+        mute.click()
+        self.assertEqual(mute.get_attribute("aria-pressed"), "true")
+        self.assertEqual(self.js("player.state"), "idle")
+        self.assertIsNone(self.js("player.audio || null"))
+        p.reload()
+        self.assertEqual(slider.input_value(), "3")
+        self.assertEqual(mute.get_attribute("aria-pressed"), "true")
+        self.assertEqual(self.js("player.state"), "idle")
+        self.assertIsNone(self.js("player.audio || null"))
+        self.assertEqual(self.media_requests, [])
+        p.click("#expandPlayer")
+        self.assertEqual(p.locator("#fullVolume").input_value(), "3")
+        self.assertEqual(p.locator("#fullMute").get_attribute("aria-pressed"), "true")
+        p.click("#closeModal")
+        p.click("#playPauseBtn")
+        self.wait("player.state === 'playing'")
+        self.wait("Math.abs(player.audio.volume - .03) < .001")
+        self.assertTrue(self.js("player.audio.muted"))
+        mute.click()
+        self.assertFalse(self.js("player.audio.muted"))
+        p.click("#playPauseBtn")
+        self.wait("player.state === 'paused'")
+        slider.focus()
+        slider.press("End")
+        self.assertEqual(self.js("player.volume"), 1)
+        self.assertIsNone(self.js("player.audio || null"))
+        self.assertEqual(p.inner_text("#volumeValue"), "100%")
+        p.click("#playPauseBtn")
+        self.wait("player.state === 'playing'")
+        self.wait("player.audio.volume > .999")
+        p.click("#playPauseBtn")
 
     def test_first_visit_without_directory(self):
         p = self.page

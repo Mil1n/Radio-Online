@@ -1,5 +1,6 @@
 """Run with python3 scripts/browser_test.py. Uses a local server, no public radio services."""
 import io
+from datetime import datetime, timezone, timedelta
 import json
 import os
 import threading
@@ -56,6 +57,8 @@ class RadioTests(unittest.TestCase):
         self.requests = []
         self.media_requests = []
         self.failures = set()
+        self.directory_fixture = self._testMethodName == "test_directory_freshness_and_manual_refresh"
+        self.directory_outage = False
         self.page = self.browser.new_page(
             viewport=dict(width=1440, height=920),
             service_workers="allow" if self._testMethodName == "test_offline_shell" else "block"
@@ -66,6 +69,7 @@ class RadioTests(unittest.TestCase):
         # No real broadcasters or metadata providers are contacted. Only the
         # exact local fixture server is passed through; external URLs are mocked.
         self.page.route("**/*", self.handle)
+        if self.directory_fixture: self.page.clock.install()
         self.page.goto(self.base)
         self.js = self.page.evaluate
         self.wait = self.page.wait_for_function
@@ -95,14 +99,104 @@ class RadioTests(unittest.TestCase):
                           "Access-Control-Expose-Headers": "icy-metaint"})
         elif url.hostname == "nl1.api.radio-browser.info":
             query = parse_qs(url.query)
-            if url.path.endswith("/countries"):
+            if self.directory_fixture and self.directory_outage:
+                route.abort()
+            elif url.path.endswith("/countries"):
                 route.fulfill(json=[dict(iso_3166_1="JP")])
+            elif self.directory_fixture and url.path.endswith("/stations/search"):
+                now = datetime.now(timezone.utc)
+                fixtures = {
+                    "Radio Paradise": dict(name="Radio Paradise", url_resolved="https://stream.radioparadise.com/mp3-192", lastcheckok=1),
+                    "Радио Рекорд": dict(name="Радио Рекорд", url_resolved="https://radiorecord.hostingradio.ru/rr_main96.aacp", lastcheckok=0),
+                    "FIP": dict(name="FIP", url_resolved="https://icecast.radiofrance.fr/fip-midfi.mp3", lastcheckok=1),
+                    "Европа Плюс": dict(name="Европа Плюс", url_resolved="https://example.test/not-the-same-stream", lastcheckok=1),
+                }
+                name = query.get("name", [""])[0]
+                if name in fixtures:
+                    row = fixtures[name]
+                    row.update(stationuuid="fixture-"+name, lastchecktime_iso8601=(now-timedelta(hours=72 if name=="FIP" else 1)).isoformat())
+                    route.fulfill(json=[row])
+                else:
+                    route.fulfill(json=[dict(REMOTE, lastchecktime_iso8601=now.isoformat())])
             elif query.get("name") == ["Tokyo"] or query.get("countrycode") == ["JP"]:
                 route.fulfill(json=[REMOTE])
             else:
                 route.abort()
         else:
             route.abort()
+
+    def test_directory_freshness_and_manual_refresh(self):
+        p = self.page
+        self.wait("directoryStatus(starterStations[0]).state === 'verified' && directoryStatus(starterStations[1]).state === 'unavailable' && directoryStatus(starterStations[2]).state === 'stale'")
+        self.wait("JSON.parse(localStorage.getItem('radio-online:starter-checks-v1'))['local-europa']")
+        self.assertEqual(self.js("starterStations.slice(0,4).map(s=>directoryStatus(s).state)"),
+                         ["verified","unavailable","stale","unknown"])
+        self.assertEqual(self.media_requests, [])
+        self.assertIn("Каталог: доступна",p.locator(".station").first.inner_text())
+        self.assertIn("Каталог: недоступна",p.locator(".station").nth(1).inner_text())
+        self.assertIn("Каталог: устарело",p.locator(".station").nth(2).inner_text())
+        self.assertIn("Каталог: нет проверки",p.locator(".station").nth(3).inner_text())
+        self.assertTrue(p.locator("#catalogRefresh").is_visible())
+        if os.getenv("CATALOG_SCREENSHOT"):
+            p.locator(".directory").scroll_into_view_if_needed()
+            p.evaluate("""() => {
+                const title = document.getElementById('pageTitle');
+                title.scrollIntoView({block:'start', behavior:'instant'});
+                window.scrollBy(0,-100);
+                const badge=document.createElement('small');
+                badge.id='testSnapshotLabel';
+                badge.textContent='ДЕМО · синтетические данные, не реальные проверки';
+                badge.style.cssText='display:block;color:#ffca91;font-size:12px';
+                document.querySelector('.catalog-status-text').prepend(badge);
+            }""")
+            p.screenshot(path=os.environ["CATALOG_SCREENSHOT"], animations="disabled")
+            p.locator("#testSnapshotLabel").evaluate("el=>el.remove()")
+        p.click("#advancedModeToggle")
+        p.check("#verifiedOnly")
+        names=p.locator("#stationList strong").all_text_contents()
+        self.assertIn("Radio Paradise",names)
+        self.assertIn("Tokyo Beats",names)
+        self.assertNotIn("Радио Рекорд",names)
+        self.assertNotIn("FIP",names)
+        p.uncheck("#verifiedOnly")
+        # No background media connections; local synthetic playback updates a separate badge.
+        p.locator(".station-main").first.click()
+        self.wait("player.state==='playing' && RadioExperience.status(starterStations[0])?.status==='ok'")
+        self.assertIn("Эфир запускался",p.locator(".station").first.inner_text())
+        self.assertIn("Каталог: доступна",p.locator(".station").first.inner_text())
+        p.click("#playPauseBtn")
+        # Explicit fallback switch prevents a failed attempt from tuning another station.
+        p.click("#settingsBtn")
+        p.uncheck("#autoFallback")
+        p.click("#closeModal")
+        self.failures.add("radiorecord.hostingradio.ru")
+        p.locator(".station-main").nth(1).click()
+        self.wait("player.state==='error'")
+        self.assertEqual(self.js("player.current.stationuuid"),"local-record")
+        self.assertIn("Сбой воспроизведения",p.locator(".station").nth(1).inner_text())
+        # Preserve cached directory observations and actual local playback data during outage.
+        self.directory_outage=True
+        p.click("#catalogRefresh")
+        self.wait("document.getElementById('statusLine').textContent.includes('копия от')")
+        self.assertEqual(self.js("directoryStatus(starterStations[0]).state"),"verified")
+        self.assertEqual(self.js("directoryStatus(starterStations[2]).state"),"stale")
+        p.reload()
+        self.wait("document.getElementById('statusLine').textContent.includes('копия от')")
+        self.assertEqual(self.js("directoryStatus(starterStations[0]).state"),"verified")
+        self.assertFalse(self.js("player.autoFallback"))
+        # Bounded automatic metadata refresh while visible, not new playback.
+        self.directory_outage=False
+        hits=len(self.requests)
+        media=len(self.media_requests)
+        p.clock.fast_forward(901000)
+        p.clock.run_for(500)
+        self.wait("document.getElementById('statusLine').textContent.includes('получен')")
+        self.assertGreater(len(self.requests),hits)
+        self.assertEqual(len(self.media_requests),media)
+        for width,height in [(1536,700),(390,844),(320,568)]:
+            p.set_viewport_size(dict(width=width,height=height))
+            self.assertTrue(p.locator("#catalogRefresh").is_visible())
+            self.assertTrue(self.js("document.documentElement.scrollWidth <= innerWidth+1"))
 
     def test_volume_preference_and_responsive_dock(self):
         p = self.page
@@ -349,7 +443,7 @@ class RadioTests(unittest.TestCase):
         p.locator(".station-main").first.click()
         self.wait("player.state==='playing'")
         self.wait("RadioExperience.exportStats().rows.some(r=>r.ms>=500)",timeout=7000)
-        self.assertIn("Слышал эфир",p.locator(".station").first.inner_text())
+        self.assertIn("Эфир запускался",p.locator(".station").first.inner_text())
         p.click("#wrappedBtn")
         self.assertIn("ПРОСЛУШАНО",p.inner_text("#modalContent"))
         p.click("#closeModal")

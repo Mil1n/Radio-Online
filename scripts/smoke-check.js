@@ -6,6 +6,7 @@ const html = fs.readFileSync("index.html", "utf8");
 const worker = fs.readFileSync("service-worker.js", "utf8");
 const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
 const scripts = [...html.matchAll(/<script defer src="([^"]+)"/g)].map(match => match[1]);
+const styles = [...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)].map(match => match[1]);
 const app = scripts.map(file => fs.readFileSync(file, "utf8")).join("\n");
 const shell = [...worker.matchAll(/"\.\/([^"]+)"/g)].map(match => match[1]);
 const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
@@ -18,7 +19,7 @@ for (const [, id] of app.matchAll(/\$\("([^"]+)"\)/g)) {
 }
 for (const file of shell) assert.ok(fs.existsSync(file), `Missing shell file: ${file}`);
 assert.ok(manifest.name && manifest.start_url && manifest.icons?.length);
-for (const file of [...scripts, ...manifest.icons.map(icon => icon.src), "assets/world.js"]) {
+for (const file of [...scripts, ...styles, ...manifest.icons.map(icon => icon.src), "assets/world.js"]) {
   assert.ok(shell.includes(file), `Missing offline asset: ${file}`);
 }
 new vm.Script(app);

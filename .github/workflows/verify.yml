@@ -1,0 +1,27 @@
+name: Radio Studio checks
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Static and module checks
+        run: |
+          node scripts/smoke-check.js
+          node --test scripts/studio-*.test.js
+          python -m json.tool manifest.json >/dev/null
+      - run: pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - name: Browser checks with fully mocked radio sources
+        run: python scripts/browser_test.py

@@ -2,7 +2,6 @@
 import io
 import json
 import os
-import shutil
 import threading
 import unittest
 import wave
@@ -43,7 +42,7 @@ class RadioTests(unittest.TestCase):
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.server.server_port}/"
         cls.pw = sync_playwright().start()
-        cls.browser = cls.pw.chromium.launch(executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"))
+        cls.browser = cls.pw.chromium.launch(executable_path=os.getenv("CHROMIUM") or None)
 
     @classmethod
     def tearDownClass(cls):
@@ -62,7 +61,10 @@ class RadioTests(unittest.TestCase):
         )
         self.page.set_default_timeout(5000)
         self.page.on("pageerror", lambda exc: self.errors.append(exc.stack))
-        self.page.route("https://**/*", self.handle)
+        self.page.on("console", lambda msg: self.errors.append(msg.text) if msg.type=="error" and msg.text.startswith("Radio Studio ") else None)
+        # No real broadcasters or metadata providers are contacted. Only the
+        # exact local fixture server is passed through; external URLs are mocked.
+        self.page.route("**/*", self.handle)
         self.page.goto(self.base)
         self.js = self.page.evaluate
         self.wait = self.page.wait_for_function
@@ -74,6 +76,9 @@ class RadioTests(unittest.TestCase):
     def handle(self, route):
         req = route.request
         url = urlparse(req.url)
+        if req.url.startswith(self.base):
+            route.continue_()
+            return
         self.requests.append(req.url)
         if req.resource_type == "media":
             if url.hostname in self.failures:
@@ -364,6 +369,103 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(p.inner_text("#stationList strong"), "Radio Paradise")
         p.click("#sidebar [data-view=map]")
         self.wait("document.querySelectorAll('#world path').length > 150")
+        p.click("#studioBtn")
+        p.locator(".studio-tab[data-studio-tab=receiver]").click()
+        self.assertTrue(p.locator("#studioPanel").inner_text().strip())
+        p.locator(".studio-tab[data-studio-tab=expeditions]").click()
+        self.assertTrue(p.locator("#studioPanel").inner_text().strip())
+
+    def test_studio_actions_with_synthetic_stream(self):
+        p = self.page
+        p.locator(".fav").first.click()
+        p.click("#studioBtn")
+        panel = p.locator("#studioPanel")
+        def tab(key):
+            p.locator(f".studio-tab[data-studio-tab={key}]").click()
+        # Tuning scale is preview only; save/recall is explicit.
+        panel.get_by_role("slider",name="Виртуальный индекс станции").fill("1")
+        self.assertEqual(self.js("player.state"),"idle")
+        selected = panel.locator(".rs-receiver-preview").inner_text()
+        panel.get_by_role("button",name="Запомнить выбранную станцию в P1").click()
+        self.assertIn(selected,panel.locator(".rs-receiver-recall").first.inner_text())
+        self.assertEqual(self.js("player.state"),"idle")
+        tab("schedule")
+        panel.locator("input[type=time]").fill("09:00")
+        panel.locator("select").select_option(index=1)
+        panel.get_by_role("button",name="Добавить",exact=True).click()
+        self.assertIn("09:00",panel.locator(".radio-schedule-list").inner_text())
+        panel.get_by_role("button",name="Включить расписание",exact=True).click()
+        self.assertEqual(self.js("player.state"),"idle")
+        panel.get_by_role("button",name="Выключить расписание",exact=True).click()
+        tab("diary")
+        diary = panel.get_by_role("checkbox",name="Включить локальный музыкальный дневник")
+        self.assertFalse(diary.is_checked())
+        diary.check()
+        tab("car")
+        panel.get_by_role("button",name="Radio Paradise",exact=True).click()
+        self.wait("player.state==='playing' && player.track?.title === 'Song'")
+        tab("diagnostics")
+        self.assertNotEqual(panel.locator("[data-diag-connect]").inner_text(),"—")
+        tab("expeditions")
+        self.wait("RadioExperience.exportStats().rows.some(r=>r.ms>0)",timeout=7000)
+        self.wait("document.querySelector('.expedition-passport button[data-code=US]')")
+        tab("diary")
+        panel.get_by_role("button",name="В закладки: Song").click()
+        with p.expect_download() as downloaded:
+            panel.get_by_role("button",name="Экспорт JSON").click()
+        entry=json.loads(downloaded.value.path().read_text())["entries"][0]
+        self.assertEqual(entry["title"],"Song")
+        self.assertEqual(entry["artist"],"Singer")
+        self.assertTrue(entry["bookmarked"])
+        self.assertEqual(set(entry),{"title","artist","at","bookmarked"})
+        tab("car")
+        panel.get_by_role("button",name="Отключить звук").click()
+        self.assertTrue(self.js("player.muted"))
+        panel.get_by_role("button",name="Пауза",exact=True).click()
+        self.assertEqual(self.js("player.state"),"paused")
+        p.click("#closeModal")
+        p.reload()
+        p.click("#studioBtn")
+        self.assertIn(selected,panel.locator(".rs-receiver-recall").first.inner_text())
+        tab("schedule")
+        self.assertIn("09:00",panel.locator(".radio-schedule-list").inner_text())
+        self.assertTrue(panel.get_by_role("button",name="Включить расписание",exact=True).is_visible())
+        tab("diary")
+        self.assertTrue(panel.get_by_role("button",name="Убрать закладку: Song").is_visible())
+
+    def test_radio_studio_tabs_and_single_player(self):
+        p = self.page
+        old = self.js("JSON.stringify(library)")
+        p.click("#studioBtn")
+        self.assertEqual(p.locator(".studio-tab").count(), 6)
+        for width, height in ((1440,920),(390,844),(320,640),(844,390)):
+            p.set_viewport_size(dict(width=width,height=height))
+            for key in ("receiver","expeditions","schedule","diary","diagnostics","car"):
+                p.locator(f".studio-tab[data-studio-tab={key}]").click()
+                self.assertEqual(p.locator("#studioPanel").get_attribute("data-studio-tab"),key)
+                self.assertTrue(p.locator("#studioPanel").inner_text().strip(),key)
+                self.assertLessEqual(self.js("$('modal').scrollWidth-$('modal').clientWidth"),2,(key,width))
+                self.assertLessEqual(self.js("document.documentElement.scrollWidth"),width,(key,width))
+        self.assertEqual(self.js("JSON.stringify(library)"),old)
+        self.assertEqual(self.js("player.state"),"idle")
+        p.keyboard.press("Escape")
+        self.assertFalse(p.locator("#modal").is_visible())
+        p.set_viewport_size(dict(width=390,height=844))
+        p.click("#menuBtn")
+        p.locator("#modalContent").get_by_role("button",name="Radio Studio",exact=True).click()
+        self.assertTrue(p.locator("#studioPanel").is_visible())
+        p.click("#closeModal")
+        p.set_viewport_size(dict(width=1440,height=920))
+        p.locator(".station-main").first.click()
+        self.wait("player.state==='playing' && player.track?.title === 'Song'")
+        self.js("window.fixtureAudio=player.audio")
+        p.click("#studioBtn")
+        for key in ("receiver","expeditions","schedule","diary","diagnostics","car"):
+            p.locator(f".studio-tab[data-studio-tab={key}]").click()
+            self.assertTrue(self.js("player.audio===window.fixtureAudio"),key)
+        p.click("#closeModal")
+        p.click("#playPauseBtn")
+        self.assertEqual(self.js("player.state"),"paused")
 
 
 if __name__ == "__main__":

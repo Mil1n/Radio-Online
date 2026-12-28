@@ -1,0 +1,27 @@
+const {test}=require('node:test');const assert=require('node:assert/strict');
+const {KEY,MAX_ENTRIES,MAX_BOOKMARKS,cleanTrack,audibleTrack,normalizeDiary,createDiary}=require('../js/studio-diary.js');
+const fixture=()=>{const map=new Map([['legacy','untouched']]);let writes=0;const storage={getItem:k=>map.get(k)??null,setItem:(k,v)=>{writes++;map.set(k,v)}};let id=0,now=1000;return {map,storage,writes:()=>writes,diary:createDiary(storage,()=>++now,()=>`track-${++id}`)}};
+const player=(track={title:'Synthetic One',artist:'Fixture Artist'},extra={})=>({state:'playing',volume:.8,muted:false,audio:{paused:false,readyState:2,volume:.8,muted:false,ended:false},track,...extra});
+test('off by default and only actual audible metadata observed; no URL/audio/art fields',()=>{
+ const f=fixture();assert.equal(f.diary.enabled,false);assert.equal(f.diary.observe(player()),false);assert.equal(f.writes(),0);f.diary.enable(true);
+ for(const p of [player(null),player(undefined,{state:'connecting'}),player(undefined,{state:'paused'}),player(undefined,{audio:{paused:true,readyState:2,volume:.8,muted:false}}),player(undefined,{audio:{paused:false,readyState:1,volume:.8,muted:false}}),player(undefined,{audio:{paused:false,readyState:2,volume:0,muted:false}}),player(undefined,{muted:true}),player(undefined,{audio:{paused:false,readyState:2,volume:.8,muted:true}})])assert.equal(f.diary.observe(p),false);
+ assert.equal(f.diary.observe(player({title:'Synthetic One',artist:'Fixture Artist',cover:'https://example.invalid/art',url:'https://example.invalid/audio',lyrics:'never save'})),true);
+ const saved=JSON.parse(f.map.get(KEY));assert.deepEqual(saved.entries[0],{id:'track-1',at:1001,title:'Synthetic One',artist:'Fixture Artist',bookmarked:false});assert.equal(f.map.get('legacy'),'untouched');
+});
+test('repeated polls and temporary pauses/missing metadata dedup, new tracks recorded',()=>{
+ const f=fixture();f.diary.enable(true);assert.equal(f.diary.observe(player()),true);const writes=f.writes();for(let i=0;i<100;i++)assert.equal(f.diary.observe(player()),false);assert.equal(f.writes(),writes);
+ f.diary.observe(player(null));f.diary.observe(player(undefined,{state:'paused'}));assert.equal(f.diary.observe(player({title:' synthetic one ',artist:'fixture artist'})),false);assert.equal(f.diary.observe(player({title:'Synthetic Two',artist:'Fixture Artist'})),true);assert.equal(f.diary.observe(player()),true);assert.equal(f.diary.snapshot().entries.length,3);f.diary.enable(false);assert.equal(f.diary.observe(player({title:'Other'})),false);assert.equal(f.diary.snapshot().entries.length,3);
+});
+test('strict bounded title/artist sanitization, reject link-like title, ignore cover and malformed values',()=>{
+ for(const title of ['https://example.invalid/live','www.example.invalid','example.invalid/track','file:///x','10.0.0.1:8080/live','x'.repeat(181),'',null])assert.equal(cleanTrack({title}),null);
+ assert.deepEqual(cleanTrack({title:'  Synthetic\n Track\u0000  ',artist:'https://example.invalid'}),{title:'Synthetic Track',artist:''});assert.deepEqual(cleanTrack({title:'Fixture <b> text',artist:'Demo',cover:'http://example.invalid'}),{title:'Fixture <b> text',artist:'Demo'});assert.equal(audibleTrack(player(undefined,{audio:null})),null);
+});
+test('bookmarks bounded and retained through diary trimming; clear needs explicit confirmation',()=>{
+ const f=fixture();f.diary.enable(true);for(let i=0;i<MAX_BOOKMARKS+1;i++)f.diary.observe(player({title:'Fixture '+i}));const first=f.diary.snapshot().entries.at(-1);for(const entry of f.diary.snapshot().entries.slice(1))assert.equal(f.diary.bookmark(entry.id,true),true);assert.equal(f.diary.bookmark(f.diary.snapshot().entries[0].id,true),false);
+ for(let i=MAX_BOOKMARKS+1;i<MAX_ENTRIES+50;i++)f.diary.observe(player({title:'Fixture '+i}));const state=f.diary.snapshot();assert.equal(state.entries.length,MAX_ENTRIES);assert.equal(state.entries.filter(e=>e.bookmarked).length,MAX_BOOKMARKS);assert.ok(state.entries.some(e=>e.id===first.id));assert.equal(f.diary.clear(),false);assert.equal(f.diary.snapshot().entries.length,MAX_ENTRIES);assert.equal(f.diary.clear(true),true);assert.equal(f.diary.snapshot().entries.length,0);assert.equal(f.diary.observe(player({title:'Fixture '+(MAX_ENTRIES+49)})),false);
+});
+test('storage roundtrip, metadata-only export, corrupt and quota errors fail gracefully',()=>{
+ const f=fixture();f.diary.enable(true);f.diary.observe(player());const id=f.diary.snapshot().entries[0].id;f.diary.bookmark(id,true);const second=createDiary(f.storage);assert.equal(second.enabled,true);assert.equal(second.snapshot().entries[0].bookmarked,true);assert.deepEqual(Object.keys(second.export().entries[0]).sort(),['artist','at','bookmarked','title']);f.diary.bookmark(id,false);assert.equal(f.diary.snapshot().entries[0].bookmarked,false);
+ f.map.set(KEY,'{"version":1,"enabled":true,"entries":[{"url":"https://example.invalid"}]}');const corrupted=createDiary(f.storage);assert.equal(corrupted.enabled,false);assert.ok(corrupted.error);assert.equal(corrupted.observe(player()),false);assert.equal(normalizeDiary({version:1,enabled:true,entries:[],extra:'x'}),null);
+ const unavailable=createDiary({getItem:()=>null,setItem:()=>{throw Error('quota')}},()=>1,()=> 'id');assert.equal(unavailable.enable(true),true);assert.equal(unavailable.observe(player()),true);assert.ok(unavailable.error);assert.equal(unavailable.snapshot().entries.length,1);
+});
